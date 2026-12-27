@@ -7,6 +7,7 @@ from aiohttp import web, WSMsgType
 ARCHIVO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos.json")
 BASE = re.sub(r"([?&])channel_binding=[^&]*&?", r"\1", os.environ.get("DATABASE_URL", "")).rstrip("?&")
 cuentas, intentos, bd = {}, {}, None
+presentes = {}  # id de cada juego en línea -> última vez que avisó
 
 async def abrir_datos(app):
     global bd
@@ -40,6 +41,15 @@ async def permisos(req):
 async def cuenta(req):
     try:
         p = await req.json()
+        if p["accion"] == "presencia":
+            ahora, quien = time.time(), str(p["id"])[:32]
+            if p.get("en"):
+                presentes[quien] = ahora
+            else:
+                presentes.pop(quien, None)
+            for k in [k for k, t in presentes.items() if ahora - t > 30]:
+                del presentes[k]
+            return responder(True, conectados=len(presentes))
         accion, nombre = p["accion"], str(p["usuario"]).strip()
         uid = nombre.lower()
         c = cuentas.get(uid)
