@@ -1,83 +1,88 @@
 # Uso: pip install -r requirements.txt && python3 servidor.py  (puerto 8080 o variable PORT)
-# Salas online en /ws y cuentas por POST en /. Las cuentas se guardan en datos.json.
-import json, os, time, hashlib, hmac
-import random
+# Cuentas por POST en / y salas en /ws. Con DATABASE_URL las cuentas van a Postgres;
+# sin ella, a datos.json (que en Render gratis se borra al reiniciar).
+import asyncio, hashlib, hmac, json, os, random, re, secrets, time
 from aiohttp import web, WSMsgType
 
 ARCHIVO = os.path.join(os.path.dirname(os.path.abspath(__file__)), "datos.json")
-PRECIOS = {"Original": 0, "Arena": 100, "Bosque": 150, "Glaciar": 250, "Carmesí": 350, "Violeta": 500, "Dorado": 1000}
-cupos = {}
-try:
-    with open(ARCHIVO, encoding="utf-8") as f:
-        cuentas = json.load(f)
-except FileNotFoundError:
-    cuentas = {}
+BASE = re.sub(r"([?&])channel_binding=[^&]*&?", r"\1", os.environ.get("DATABASE_URL", "")).rstrip("?&")
+cuentas, intentos, bd = {}, {}, None
 
-def nivel(e):
-    return min(20, e["xp"] // 100)
+async def abrir_datos(app):
+    global bd
+    if BASE:
+        import asyncpg
+        bd = await asyncpg.create_pool(BASE, min_size=0, max_size=4)
+        await bd.execute("create table if not exists cuentas (id text primary key, datos text not null)")
+        for f in await bd.fetch("select id, datos from cuentas"):
+            cuentas[f["id"]] = json.loads(f["datos"])
+    elif os.path.exists(ARCHIVO):
+        with open(ARCHIVO, encoding="utf-8") as f:
+            cuentas.update(json.load(f))
 
-def hacer(uid, e, accion, dato):
-    if accion == "baja":
-        # Límite contra trampas: hasta 10 de golpe y después 1 cada 2 segundos
-        ahora = time.time()
-        cupo, antes = cupos.get(uid, (10, ahora))
-        cupo = min(10, cupo + (ahora - antes) / 2)
-        n = max(0, min(int(dato), int(cupo)))
-        cupos[uid] = (cupo - n, ahora)
-        e["oro"] += 10 * n
-        e["xp"] += 25 * n
-    elif accion in ("comprar", "equipar"):
-        if dato not in PRECIOS:
-            return "Ese color no existe"
-        if accion == "equipar":
-            if dato in e["inventario"]:
-                e["equipado"] = dato
-        elif dato in e["inventario"]:
-            return "Ya lo tenés"
-        elif e["oro"] < PRECIOS[dato]:
-            return "Te falta oro"
-        else:
-            e["oro"] -= PRECIOS[dato]
-            e["inventario"].append(dato)
-            return "Compraste " + dato
-    elif accion == "cobrar":
-        n = int(dato)
-        if 1 <= n <= nivel(e) and n not in e["cobrados"]:
-            e["cobrados"].append(n)
-            e["oro"] += 50
-            return "+50 de oro"
-    elif accion == "amigo":
-        nombre = str(dato).strip()[:20]
-        if nombre and nombre not in e["amigos"] and len(e["amigos"]) < 50:
-            e["amigos"].append(nombre)
-    elif accion == "borrar_amigo":
-        if dato in e["amigos"]:
-            e["amigos"].remove(dato)
-    elif accion == "clan":
-        e["clan"] = str(dato).strip()[:20]
-    return ""
+async def grabar(uid):
+    if bd:
+        await bd.execute("insert into cuentas values ($1, $2) on conflict (id) do update set datos = $2", uid, json.dumps(cuentas[uid]))
+    else:
+        with open(ARCHIVO + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(cuentas, f)
+        os.replace(ARCHIVO + ".tmp", ARCHIVO)
 
-salas = {}  # codigo -> {"publica", "gente": {lugar: (ws, nombre)}, "mapa": None hasta empezar}
+def huella(clave, sal):
+    return hashlib.pbkdf2_hmac("sha256", clave.encode(), bytes.fromhex(sal), 100_000).hex()
+
+def responder(ok, codigo=200, **datos):
+    return web.json_response(dict(datos, ok=ok), status=codigo, headers={"Access-Control-Allow-Origin": "*"})
+
+async def permisos(req):
+    return web.Response(headers={"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type"})
 
 async def cuenta(req):
     try:
         p = await req.json()
-        uid, clave = str(p["id"])[:32], str(p["clave"])
-        huella = hashlib.sha256(clave.encode()).hexdigest()
+        accion, nombre = p["accion"], str(p["usuario"]).strip()
+        uid = nombre.lower()
         c = cuentas.get(uid)
-        if c is None:
-            c = cuentas[uid] = {"huella": huella, "estado": {"oro": 200, "xp": 0, "inventario": ["Original"], "equipado": "Original", "cobrados": [], "amigos": [], "clan": ""}}
-        if not hmac.compare_digest(c["huella"], huella):
-            return web.json_response({"ok": False}, status=403)
-        e = c["estado"]
-        msg = hacer(uid, e, p["accion"], p.get("dato"))
-        miembros = sum(1 for x in cuentas.values() if e["clan"] and x["estado"]["clan"] == e["clan"])
-        with open(ARCHIVO + ".tmp", "w", encoding="utf-8") as f:
-            json.dump(cuentas, f)
-        os.replace(ARCHIVO + ".tmp", ARCHIVO)
-        return web.json_response({"ok": True, "msg": msg, "estado": dict(e, miembros=miembros)})
+        if accion in ("registrar", "entrar"):
+            clave = str(p["clave"])
+            if accion == "registrar":
+                if not re.fullmatch(r"\w{3,14}", nombre) or not 6 <= len(clave) <= 64:
+                    return responder(False, msg="Nombre de 3 a 14 letras o números y contraseña de 6 o más")
+                if c:
+                    return responder(False, msg="Ese nombre ya está usado")
+                sal = secrets.token_hex(16)
+                h = await asyncio.to_thread(huella, clave, sal)
+                if uid in cuentas:
+                    return responder(False, msg="Ese nombre ya está usado")
+                c = cuentas[uid] = {"nombre": nombre, "sal": sal, "huella": h, "tokens": [], "datos": dict(p.get("datos") or {})}
+            else:
+                ahora = time.time()
+                previos = [t for t in intentos.get(uid, []) if ahora - t < 300]
+                if len(previos) >= 10:
+                    return responder(False, msg="Demasiados intentos, esperá 5 minutos")
+                intentos[uid] = previos + [ahora]
+                if not c or not hmac.compare_digest(c["huella"], await asyncio.to_thread(huella, clave, c["sal"])):
+                    return responder(False, msg="Nombre o contraseña incorrectos")
+                intentos.pop(uid)
+            token = secrets.token_hex(24)
+            c["tokens"] = (c["tokens"] + [hashlib.sha256(token.encode()).hexdigest()])[-5:]
+            await grabar(uid)
+            return responder(True, usuario=c["nombre"], token=token, datos=c["datos"])
+        if not c or hashlib.sha256(str(p["token"]).encode()).hexdigest() not in c["tokens"]:
+            return responder(False, 403, msg="La sesión venció, entrá de nuevo")
+        if accion == "guardar":
+            if not isinstance(p["datos"], dict):
+                return responder(False, 400)
+            c["datos"] = p["datos"]
+            await grabar(uid)
+            return responder(True)
+        if accion == "cargar":
+            return responder(True, datos=c["datos"])
+        return responder(False, 400)
     except (ValueError, KeyError, TypeError):
-        return web.json_response({"ok": False}, status=400)
+        return responder(False, 400)
+
+salas = {}  # codigo -> {"publica", "gente": {lugar: (ws, nombre)}, "mapa": None hasta empezar}
 
 async def enviar(ws, m):
     try:
@@ -154,6 +159,7 @@ async def sala_ws(req):
 async def inicio(req):
     return web.Response(text="Turno Nocturno: servidor activo")
 
-app = web.Application(client_max_size=4096)
-app.add_routes([web.get("/", inicio), web.post("/", cuenta), web.get("/ws", sala_ws)])
+app = web.Application(client_max_size=1_000_000)
+app.on_startup.append(abrir_datos)
+app.add_routes([web.get("/", inicio), web.post("/", cuenta), web.options("/", permisos), web.get("/ws", sala_ws)])
 web.run_app(app, port=int(os.environ.get("PORT", 8080)))
